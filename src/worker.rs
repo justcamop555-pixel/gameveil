@@ -56,8 +56,6 @@ pub enum WorkerEvent {
     Applied {
         request_id: u64,
         client_id: String,
-        /// Non-fatal problems, e.g. an image that could not be proxied.
-        warnings: Vec<String>,
     },
     ApplyFailed {
         request_id: u64,
@@ -89,7 +87,6 @@ enum Command {
         // Boxed to keep the command channel small (an Activity is much larger
         // than the other commands).
         activity: Box<Activity>,
-        proxy_images: bool,
     },
     Clear {
         request_id: u64,
@@ -117,18 +114,11 @@ impl WorkerHandle {
     }
 
     /// Show `activity`. Connects first when necessary.
-    pub fn apply(
-        &self,
-        request_id: u64,
-        client_id: impl Into<String>,
-        activity: Activity,
-        proxy_images: bool,
-    ) {
+    pub fn apply(&self, request_id: u64, client_id: impl Into<String>, activity: Activity) {
         let _ = self.tx.send(Command::Apply {
             request_id,
             client_id: client_id.into(),
             activity: Box::new(activity),
-            proxy_images,
         });
     }
 
@@ -387,14 +377,13 @@ impl Worker {
                 request_id,
                 client_id,
                 activity,
-                proxy_images,
-            } => self.apply(request_id, &client_id, *activity, proxy_images),
+            } => self.apply(request_id, &client_id, *activity),
             Command::Clear { request_id } => self.clear(request_id),
             Command::Shutdown => {}
         }
     }
 
-    fn apply(&mut self, request_id: u64, client_id: &str, activity: Activity, proxy_images: bool) {
+    fn apply(&mut self, request_id: u64, client_id: &str, activity: Activity) {
         if let Err(failure) = self.ensure_connected(client_id) {
             self.emit(WorkerEvent::ApplyFailed {
                 request_id,
@@ -403,18 +392,6 @@ impl Worker {
                 connection_lost: failure.connection_lost,
             });
             return;
-        }
-
-        let mut activity = activity;
-        let mut warnings = Vec::new();
-        if proxy_images {
-            let cdn_host = self
-                .client
-                .as_ref()
-                .map(|c| c.ready().cdn_host.clone())
-                .unwrap_or_else(|| "cdn.discordapp.com".into());
-            warnings =
-                crate::discord::images::proxy_activity_images(&mut activity, client_id, &cdn_host);
         }
 
         let result = match self.client.as_mut() {
@@ -430,7 +407,6 @@ impl Worker {
             Ok(()) => self.emit(WorkerEvent::Applied {
                 request_id,
                 client_id: client_id.to_string(),
-                warnings,
             }),
             Err(failure) => {
                 let retryable = failure.retryable();

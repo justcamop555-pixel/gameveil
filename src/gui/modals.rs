@@ -80,14 +80,7 @@ pub fn settings(
             );
 
             widgets::divider(ui, 14.0, 14.0);
-            widgets::section_label(ui, "Images & compatibility");
-            widgets::toggle_row(
-                ui,
-                "Proxy external images",
-                "Download https:// image URLs and upload them through Discord's media proxy when you go live. Turn this off to send URLs as-is.",
-                &mut settings.proxy_images,
-            );
-            ui.add_space(8.0);
+            widgets::section_label(ui, "Compatibility");
             widgets::toggle_row(
                 ui,
                 "Send activity name override",

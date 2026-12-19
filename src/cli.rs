@@ -12,7 +12,6 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 use crate::discord::RpcClient;
-use crate::discord::images::proxy_activity_images;
 use crate::profile::{DEFAULT_CLIENT_ID, Profile, char_len, is_valid_client_id, unix_ms};
 use crate::store::Store;
 
@@ -58,9 +57,6 @@ pub enum Command {
         /// Discord Application ID to use instead of the profile's
         #[arg(long, value_name = "ID")]
         client_id: Option<String>,
-        /// Do not upload external images through Discord's media proxy
-        #[arg(long)]
-        no_proxy: bool,
         /// Send the activity name override (Vencord/Equicord only)
         #[arg(long)]
         name_override: bool,
@@ -95,14 +91,12 @@ pub fn run(cli: Cli) -> ExitCode {
         Some(Command::Apply {
             profile,
             client_id,
-            no_proxy,
             name_override,
             dry_run,
         }) => apply(
             &store,
             &profile,
             client_id.as_deref(),
-            no_proxy,
             name_override,
             dry_run,
         ),
@@ -187,7 +181,6 @@ fn apply(
     store: &Store,
     query: &str,
     client_id_override: Option<&str>,
-    no_proxy: bool,
     name_override: bool,
     dry_run: bool,
 ) -> ExitCode {
@@ -221,7 +214,6 @@ fn apply(
     if dry_run {
         let output = serde_json::json!({
             "client_id": client_id,
-            "proxy_images": !no_proxy,
             "send_name_override": name_override,
             "activity": activity_json,
         });
@@ -240,24 +232,15 @@ fn apply(
         None => return ExitCode::FAILURE,
     };
 
-    apply_to_client(&mut client, &client_id, activity, no_proxy, &profile)
+    apply_to_client(&mut client, &client_id, activity, &profile)
 }
 
 fn apply_to_client(
     client: &mut RpcClient,
     client_id: &str,
-    mut activity: crate::discord::Activity,
-    no_proxy: bool,
+    activity: crate::discord::Activity,
     profile: &Profile,
 ) -> ExitCode {
-    if !no_proxy {
-        let cdn_host = client.ready().cdn_host.clone();
-        let warnings = proxy_activity_images(&mut activity, client_id, &cdn_host);
-        for warning in &warnings {
-            eprintln!("warning: {warning}");
-        }
-    }
-
     let activity_count = activity.to_json().map(|json| {
         let mut fields = Vec::new();
         for key in [
@@ -360,7 +343,10 @@ fn doctor(store: &Store, client_id: Option<&str>) -> ExitCode {
             if let Some(username) = &ready.username {
                 println!("Logged in to Discord as @{username}.");
             }
-            println!("External images would be uploaded via {}.", ready.cdn_host);
+            println!(
+                "Discord media proxy host: {} (external image URLs are proxied by Discord itself).",
+                ready.cdn_host
+            );
             client.close();
             println!("Doctor: everything looks good.");
             ExitCode::SUCCESS

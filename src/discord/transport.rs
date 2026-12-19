@@ -346,65 +346,239 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use std::fs::{File, OpenOptions};
-    use std::io::{Read, Write};
-    use std::os::windows::fs::OpenOptionsExt;
+    use std::ffi::OsStr;
+    use std::fs::File;
+    use std::io::{self, Read, Write};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
+    use std::ptr;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, ReadFile, WriteFile,
+    };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
     use super::{ENDPOINT_COUNT, TransportError};
 
-    /// `GENERIC_READ | GENERIC_WRITE`, the access Discord's RPC server expects.
-    const GENERIC_READ_WRITE: u32 = 0x8000_0000 | 0x4000_0000;
+    /// How long a frame write may block before the IPC connection is
+    /// considered dead. Keeps a stalled Discord pipe from freezing the worker.
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(8);
 
-    /// A Windows named pipe opened with read/write access.
-    pub(super) struct Stream(File);
+    /// A Windows named pipe opened for overlapped read/write access.
+    ///
+    /// Discord's pipe handle is synchronous unless `FILE_FLAG_OVERLAPPED` is
+    /// passed to `CreateFile`, and Windows serializes synchronous I/O on the
+    /// same file object. A dedicated reader thread blocked in `ReadFile`
+    /// would therefore block every `WriteFile` from the main thread, which
+    /// made GameVeil hang forever on the first command after the handshake.
+    /// Overlapped operations let the reader wait while frames are written.
+    pub(super) struct Stream {
+        file: Arc<File>,
+    }
 
     impl Stream {
-        pub(super) fn try_clone(&self) -> std::io::Result<Stream> {
-            Ok(Stream(self.0.try_clone()?))
+        fn new(file: File) -> Self {
+            Self {
+                file: Arc::new(file),
+            }
+        }
+
+        fn handle(&self) -> HANDLE {
+            self.file.as_raw_handle() as HANDLE
+        }
+    }
+
+    impl Clone for Stream {
+        fn clone(&self) -> Self {
+            Self {
+                file: Arc::clone(&self.file),
+            }
         }
     }
 
     impl super::IoStream for Stream {
-        fn try_clone_stream(&self) -> std::io::Result<Box<dyn super::IoStream>> {
-            Ok(Box::new(self.try_clone()?))
+        fn try_clone_stream(&self) -> io::Result<Box<dyn super::IoStream>> {
+            Ok(Box::new(self.clone()))
+        }
+    }
+
+    /// A manual-reset Windows event used to wait for one overlapped operation.
+    struct Event(HANDLE);
+
+    impl Event {
+        fn new() -> io::Result<Self> {
+            // SAFETY: null attributes/name create an unnamed manual-reset event.
+            let handle = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(handle))
+        }
+    }
+
+    impl Drop for Event {
+        fn drop(&mut self) {
+            // SAFETY: the handle was created by `CreateEventW` and is owned here.
+            unsafe {
+                CloseHandle(self.0);
+            }
         }
     }
 
     impl Read for Stream {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            self.0.read(buf)
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let event = Event::new()?;
+            let mut overlapped = OVERLAPPED {
+                hEvent: event.0,
+                ..OVERLAPPED::default()
+            };
+            let mut bytes_read = 0u32;
+            let len = buf.len().min(u32::MAX as usize) as u32;
+            // SAFETY: `buf` is valid for `len` bytes and `overlapped` stays
+            // alive until the operation has completed.
+            let result = unsafe {
+                ReadFile(
+                    self.handle(),
+                    buf.as_mut_ptr(),
+                    len,
+                    &mut bytes_read,
+                    &mut overlapped,
+                )
+            };
+            if result == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                    return Err(err);
+                }
+                let mut transferred = 0u32;
+                // SAFETY: the overlapped structure and buffer are still alive;
+                // waiting here completes the pending read before returning.
+                let finished =
+                    unsafe { GetOverlappedResult(self.handle(), &overlapped, &mut transferred, 1) };
+                if finished == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                return Ok(transferred as usize);
+            }
+            Ok(bytes_read as usize)
         }
     }
 
     impl Write for Stream {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.write(buf)
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let event = Event::new()?;
+            let mut overlapped = OVERLAPPED {
+                hEvent: event.0,
+                ..OVERLAPPED::default()
+            };
+            let mut bytes_written = 0u32;
+            let len = buf.len().min(u32::MAX as usize) as u32;
+            // SAFETY: `buf` is valid for `len` bytes and `overlapped` stays
+            // alive until the operation has completed or been cancelled.
+            let result = unsafe {
+                WriteFile(
+                    self.handle(),
+                    buf.as_ptr(),
+                    len,
+                    &mut bytes_written,
+                    &mut overlapped,
+                )
+            };
+            if result == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                    return Err(err);
+                }
+                let timeout_ms = WRITE_TIMEOUT.as_millis().min(u32::MAX as u128) as u32;
+                // SAFETY: `event.0` is a valid event handle.
+                let wait = unsafe { WaitForSingleObject(event.0, timeout_ms) };
+                if wait == WAIT_TIMEOUT {
+                    // Cancel the pending write and wait for cancellation to
+                    // finish so the stack buffer and OVERLAPPED stay valid.
+                    // SAFETY: the handle and overlapped structure are alive.
+                    unsafe {
+                        CancelIoEx(self.handle(), &overlapped);
+                    }
+                    let mut transferred = 0u32;
+                    // SAFETY: waiting for completion of the cancelled I/O.
+                    let finished = unsafe {
+                        GetOverlappedResult(self.handle(), &overlapped, &mut transferred, 1)
+                    };
+                    if finished != 0 {
+                        return Ok(transferred as usize);
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out writing to the Discord IPC pipe",
+                    ));
+                }
+                if wait != WAIT_OBJECT_0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let mut transferred = 0u32;
+                // SAFETY: the event signalled that the write completed.
+                let finished =
+                    unsafe { GetOverlappedResult(self.handle(), &overlapped, &mut transferred, 1) };
+                if finished == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                return Ok(transferred as usize);
+            }
+            Ok(bytes_written as usize)
         }
 
-        fn flush(&mut self) -> std::io::Result<()> {
-            self.0.flush()
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
         }
     }
 
+    fn open_file(path: &str) -> io::Result<File> {
+        let wide: Vec<u16> = OsStr::new(path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `handle` is a valid owned handle returned by CreateFileW.
+        Ok(unsafe { File::from_raw_handle(handle as RawHandle) })
+    }
+
     /// Open the named pipe for `name` in `dir` (the pipe namespace prefix).
-    ///
-    /// `FILE_FLAG_OVERLAPPED` is deliberately not used: the reader runs on a
-    /// dedicated thread and blocking reads are fine.
-    fn open_pipe(prefix: &str, name: &str, wait: Duration) -> std::io::Result<File> {
+    fn open_pipe(prefix: &str, name: &str, wait: Duration) -> io::Result<Stream> {
         let path = format!(r"{prefix}{name}");
         // `CreateFileW` reports ERROR_PIPE_BUSY while another instance of the
         // pipe is being created; retry for a short while before giving up,
         // which mirrors discord-rpc's WaitNamedPipe behaviour.
         let deadline = Instant::now() + wait;
         loop {
-            let result = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .access_mode(GENERIC_READ_WRITE)
-                .open(&path);
-            match result {
-                Ok(file) => return Ok(file),
+            match open_file(&path) {
+                Ok(file) => return Ok(Stream::new(file)),
                 Err(err) if Instant::now() < deadline && is_pipe_busy(&err) => {
                     std::thread::sleep(Duration::from_millis(25));
                 }
@@ -415,8 +589,8 @@ mod imp {
 
     /// True if the error is `ERROR_PIPE_BUSY` (231), meaning the pipe exists
     /// but all of its instances are busy.
-    fn is_pipe_busy(err: &std::io::Error) -> bool {
-        err.raw_os_error() == Some(231)
+    fn is_pipe_busy(err: &io::Error) -> bool {
+        err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
     }
 
     /// Open an explicit pipe path (used by `GAMEVEIL_IPC_ENDPOINT`).
@@ -429,13 +603,8 @@ mod imp {
         } else {
             format!(r"\\?\pipe\{path}")
         };
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .access_mode(GENERIC_READ_WRITE)
-            .open(&full)
-        {
-            Ok(file) => Ok(Stream(file)),
+        match open_file(&full) {
+            Ok(file) => Ok(Stream::new(file)),
             Err(err) if is_pipe_busy(&err) => Err(TransportError::BusyOrDenied),
             Err(err) => Err(TransportError::Io(err)),
         }
@@ -445,7 +614,7 @@ mod imp {
         for n in 0..ENDPOINT_COUNT {
             let name = format!("discord-ipc-{n}");
             match open_pipe(r"\\?\pipe\", &name, Duration::from_millis(750)) {
-                Ok(file) => return Ok(Some((name, Stream(file)))),
+                Ok(stream) => return Ok(Some((name, stream))),
                 Err(err) if is_pipe_busy(&err) => return Err(TransportError::BusyOrDenied),
                 // FILE_NOT_FOUND: no Discord on this endpoint; try the next one.
                 Err(_) => continue,

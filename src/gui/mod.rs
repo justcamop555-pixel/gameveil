@@ -173,7 +173,6 @@ pub struct GameVeilApp {
     /// so that it can be restored automatically.
     desired_live: Option<Profile>,
     live_applied: bool,
-    live_warnings: Vec<String>,
 
     focus_client_id: bool,
     startup_done: bool,
@@ -244,7 +243,6 @@ impl GameVeilApp {
             pending: None,
             desired_live: None,
             live_applied: false,
-            live_warnings: Vec::new(),
             focus_client_id: false,
             startup_done: false,
             allow_close: false,
@@ -507,10 +505,8 @@ impl GameVeilApp {
         let request_id = self.new_request_id();
         self.desired_live = Some(snapshot);
         self.live_applied = false;
-        self.live_warnings.clear();
         self.pending = Some(PendingRequest::Apply { request_id, auto });
-        self.worker
-            .apply(request_id, client_id, activity, self.settings.proxy_images);
+        self.worker.apply(request_id, client_id, activity);
     }
 
     fn stop_live(&mut self, notify: bool) {
@@ -522,7 +518,6 @@ impl GameVeilApp {
         }
         self.desired_live = None;
         self.live_applied = false;
-        self.live_warnings.clear();
         let request_id = self.new_request_id();
         self.pending = Some(PendingRequest::Clear { request_id, notify });
         self.worker.clear(request_id);
@@ -540,7 +535,6 @@ impl GameVeilApp {
             WorkerEvent::Applied {
                 request_id,
                 client_id: _,
-                warnings,
             } => {
                 let Some(PendingRequest::Apply {
                     request_id: expected,
@@ -559,19 +553,7 @@ impl GameVeilApp {
                     return;
                 }
                 self.live_applied = true;
-                self.live_warnings = warnings.clone();
-                if !warnings.is_empty() {
-                    let first = warnings.first().cloned().unwrap_or_default();
-                    let extra = if warnings.len() > 1 {
-                        format!(" (+{} more)", warnings.len() - 1)
-                    } else {
-                        String::new()
-                    };
-                    self.set_toast(
-                        ToastKind::Warning,
-                        format!("You're live, with a warning: {first}{extra}"),
-                    );
-                } else if auto {
+                if auto {
                     self.set_toast(
                         ToastKind::Success,
                         format!(
@@ -967,7 +949,6 @@ impl GameVeilApp {
         let live_active = self.desired_live.is_some();
         let live_matches_draft =
             live_active && self.desired_live.as_ref() == Some(&self.draft) && !dirty;
-        let live_warnings = self.live_warnings.clone();
 
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -996,16 +977,13 @@ impl GameVeilApp {
                         widgets::chip(ui, "Saved", theme::CARD_ALT, theme::MUTED);
                     }
                     if self.live_applied {
-                        let response = widgets::dot_chip(
+                        widgets::dot_chip(
                             ui,
                             "Live on Discord",
                             theme::ACCENT_DIM,
                             theme::ACCENT,
                             theme::ACCENT,
                         );
-                        if !live_warnings.is_empty() {
-                            response.on_hover_text(live_warnings.join("\n"));
-                        }
                     }
                 });
             });
@@ -1152,14 +1130,8 @@ impl GameVeilApp {
                                     preview::paint_activity_card(ui, &self.draft, &self.settings);
                                     ui.add_space(12.0);
                                     let issues = self.draft.validate();
-                                    let notices = preview::notices(&self.draft, &self.settings);
-                                    preview::check_card(
-                                        ui,
-                                        &self.draft,
-                                        &self.settings,
-                                        &issues,
-                                        &notices,
-                                    );
+                                    let notices = preview::notices(&self.draft);
+                                    preview::check_card(ui, &self.draft, &issues, &notices);
                                     preview::footnote(ui);
                                 });
                         },

@@ -30,7 +30,7 @@ pub fn show(
     ui.add_space(14.0);
     timer_card(ui, draft);
     ui.add_space(14.0);
-    artwork_card(ui, draft, settings);
+    artwork_card(ui, draft);
     ui.add_space(14.0);
     extras_card(ui, draft);
     ui.add_space(14.0);
@@ -342,16 +342,12 @@ fn countdown_controls(ui: &mut Ui, draft: &mut Profile) {
     );
 }
 
-fn artwork_card(ui: &mut Ui, draft: &mut Profile, settings: &crate::store::Settings) {
+fn artwork_card(ui: &mut Ui, draft: &mut Profile) {
     widgets::card(ui, |ui| {
         widgets::card_header(ui, "Artwork", None, |_| {});
         widgets::helper(
             ui,
-            if settings.proxy_images {
-                "Use an uploaded Rich Presence asset key, or paste a public image URL. External URLs are fetched and uploaded through Discord automatically when you go live."
-            } else {
-                "Use an uploaded Rich Presence asset key, or paste a public image URL. Image proxying is off in Settings, so external URLs are sent to Discord as-is."
-            },
+            "Use an uploaded Rich Presence asset key, or paste a public image URL. External URLs are shown through Discord's media proxy when you go live.",
         );
         ui.add_space(4.0);
 

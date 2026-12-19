@@ -28,9 +28,6 @@ pub struct Settings {
     pub auto_resume: bool,
     /// Id of the last profile selected in the UI.
     pub last_profile: Option<String>,
-    /// Download and proxy external images through Discord instead of sending
-    /// the URL as-is.
-    pub proxy_images: bool,
     /// Send the profile's optional name override in the activity payload.
     /// Only Vencord / Equicord display it; stock Discord shows the application
     /// name instead, so this is off by default.
@@ -43,7 +40,6 @@ impl Default for Settings {
             auto_reconnect: true,
             auto_resume: false,
             last_profile: None,
-            proxy_images: true,
             send_name_override: false,
         }
     }
@@ -96,7 +92,10 @@ impl Store {
             .iter()
             .filter_map(|path| fs::read_to_string(path).ok())
             .filter_map(|text| serde_json::from_str::<Profile>(&text).ok())
-            .map(|p| p.clamped())
+            .map(|mut p| {
+                crate::templates::migrate_legacy_artwork(&mut p);
+                p.clamped()
+            })
             .collect();
         for profile in &mut profiles {
             if profile.id.is_empty() {
@@ -403,7 +402,6 @@ mod tests {
         let settings = Settings::default();
         assert!(settings.auto_reconnect);
         assert!(!settings.auto_resume);
-        assert!(settings.proxy_images);
         assert!(!settings.send_name_override);
         assert!(settings.last_profile.is_none());
     }

@@ -1,13 +1,12 @@
 //! End-to-end tests for the presence worker.
 //!
 //! The worker talks to a mock Discord peer over TCP (via the
-//! `GAMEVEIL_IPC_ENDPOINT` override) and to a mock media proxy over HTTP, so
-//! these tests exercise the real transport, handshake, image upload, worker
-//! state machine and cleanup without needing Discord installed.
+//! `GAMEVEIL_IPC_ENDPOINT` override), so these tests exercise the real
+//! transport, handshake, activity payloads, worker state machine and cleanup
+//! without needing Discord installed.
 
-use std::collections::HashMap;
 use std::ffi::OsString;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -24,7 +23,6 @@ use gameveil::worker::{self, ConnectionState, WorkerEvent, WorkerHandle};
 use serde_json::{Value, json};
 
 const CLIENT_ID: &str = "1300000000000000100";
-const ASSET_PATH: &str = "mp:mock/uploaded.png";
 
 // The endpoint override is process-global, so tests in this binary take turns.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -95,7 +93,7 @@ struct MockDiscord {
 }
 
 impl MockDiscord {
-    fn start(mode: Mode, cdn_host: String) -> Self {
+    fn start(mode: Mode) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock Discord");
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -112,7 +110,7 @@ impl MockDiscord {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_nodelay(true);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                        handle_discord_connection(stream, &mode, &cdn_host, &thread_log);
+                        handle_discord_connection(stream, &mode, &thread_log);
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(10));
@@ -144,12 +142,7 @@ impl Drop for MockDiscord {
     }
 }
 
-fn handle_discord_connection(
-    mut stream: TcpStream,
-    mode: &Mode,
-    cdn_host: &str,
-    log: &Arc<Mutex<DiscordLog>>,
-) {
+fn handle_discord_connection(mut stream: TcpStream, mode: &Mode, log: &Arc<Mutex<DiscordLog>>) {
     let connection_number = {
         let mut log = log.lock().unwrap_or_else(|p| p.into_inner());
         log.connections += 1;
@@ -189,7 +182,7 @@ fn handle_discord_connection(
         "data": {
             "v": 1,
             "config": {
-                "cdn_host": cdn_host,
+                "cdn_host": "cdn.discordapp.com",
                 "api_endpoint": "//discord.com/api",
                 "environment": "production"
             },
@@ -239,252 +232,6 @@ fn handle_discord_connection(
             _ => {}
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Mock media proxy + image host (HTTP)
-// ---------------------------------------------------------------------------
-
-#[derive(Clone)]
-struct HttpRecord {
-    method: String,
-    path: String,
-    headers: HashMap<String, String>,
-}
-
-/// Method, path, headers and body of an HTTP request.
-type HttpRequestParts = (String, String, HashMap<String, String>, Vec<u8>);
-
-struct MockHttp {
-    base: String,
-    records: Arc<Mutex<Vec<HttpRecord>>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl MockHttp {
-    fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HTTP");
-        listener.set_nonblocking(true).unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let records = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_records = Arc::clone(&records);
-        let thread_stop = Arc::clone(&stop);
-
-        let thread = std::thread::spawn(move || {
-            while !thread_stop.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        // Accepted sockets inherit non-blocking mode on Windows.
-                        let _ = stream.set_nonblocking(false);
-                        handle_http_connection(stream, &thread_records);
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        Self {
-            base,
-            records,
-            stop,
-            thread: Some(thread),
-        }
-    }
-
-    fn records(&self) -> Vec<HttpRecord> {
-        self.records
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-    }
-}
-
-impl Drop for MockHttp {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-fn handle_http_connection(stream: TcpStream, records: &Arc<Mutex<Vec<HttpRecord>>>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let mut stream = stream;
-    let Ok((method, path, headers, body)) = read_http_request(&mut stream) else {
-        return;
-    };
-    records
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .push(HttpRecord {
-            method: method.clone(),
-            path: path.clone(),
-            headers,
-        });
-
-    match (method.as_str(), path.as_str()) {
-        ("GET", "/image.png") => {
-            let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-            png.extend_from_slice(b"mock image payload for gameveil tests");
-            respond(&mut stream, 200, "OK", "image/png", &png);
-        }
-        ("POST", "/external-assets") => match validate_upload(&body) {
-            Ok(()) => {
-                let response = json!({"external_asset_path": ASSET_PATH}).to_string();
-                respond(
-                    &mut stream,
-                    200,
-                    "OK",
-                    "application/json",
-                    response.as_bytes(),
-                );
-            }
-            Err(problem) => {
-                let message = json!({"message": problem}).to_string();
-                respond(
-                    &mut stream,
-                    400,
-                    "Bad Request",
-                    "application/json",
-                    message.as_bytes(),
-                );
-            }
-        },
-        _ => respond(&mut stream, 404, "Not Found", "text/plain", b"not found"),
-    }
-}
-
-/// Check the multipart upload the way Discord's media proxy would: the client
-/// id and a 32 character hex hash must be present, followed by a file part.
-fn validate_upload(body: &[u8]) -> Result<(), String> {
-    let text = String::from_utf8_lossy(body);
-    if !text.contains("name=\"client_id\"") {
-        return Err("missing client_id field".into());
-    }
-    let client_id = multipart_text_field(&text, "client_id")
-        .ok_or_else(|| "client_id field has no value".to_string())?;
-    if client_id != CLIENT_ID {
-        return Err(format!("unexpected client_id {client_id:?}"));
-    }
-    let hash =
-        multipart_text_field(&text, "hash").ok_or_else(|| "hash field has no value".to_string())?;
-    if hash.len() != 32 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(format!("unexpected hash {hash:?}"));
-    }
-    if !text.contains("name=\"file\"") || !text.contains("filename=\"image.png\"") {
-        return Err("missing image file part".into());
-    }
-    if !text.contains("Content-Type: image/png") {
-        return Err("image file part has the wrong content type".into());
-    }
-    if !text.contains("mock image payload for gameveil tests") {
-        return Err("uploaded bytes do not match the downloaded image".into());
-    }
-    Ok(())
-}
-
-fn multipart_text_field<'a>(body: &'a str, name: &str) -> Option<&'a str> {
-    let marker = format!("name=\"{name}\"");
-    let start = body.find(&marker)? + marker.len();
-    let rest = &body[start..];
-    let value_start = rest.find("\r\n\r\n")? + 4;
-    let rest = &rest[value_start..];
-    let value_end = rest.find("\r\n").unwrap_or(rest.len());
-    Some(&rest[..value_end])
-}
-
-fn respond(stream: &mut TcpStream, status: u16, reason: &str, content_type: &str, body: &[u8]) {
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(body);
-    let _ = stream.flush();
-}
-
-fn read_http_request(stream: &mut TcpStream) -> io::Result<HttpRequestParts> {
-    let mut raw = Vec::new();
-    let mut byte = [0u8; 1];
-    while !raw.ends_with(b"\r\n\r\n") {
-        stream.read_exact(&mut byte)?;
-        raw.push(byte[0]);
-        if raw.len() > 64 * 1024 {
-            return Err(io::Error::other("HTTP headers too large"));
-        }
-    }
-    let text = String::from_utf8_lossy(&raw).to_string();
-    let mut lines = text.split("\r\n");
-    let request_line = lines.next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_string();
-    let path = parts.next().unwrap_or("").to_string();
-    let mut headers = HashMap::new();
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
-        }
-    }
-    let body = if headers
-        .get("transfer-encoding")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
-    {
-        read_chunked_body(stream)?
-    } else {
-        let len = headers
-            .get("content-length")
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(0);
-        let mut body = vec![0u8; len];
-        stream.read_exact(&mut body)?;
-        body
-    };
-    Ok((method, path, headers, body))
-}
-
-fn read_line(stream: &mut TcpStream) -> io::Result<String> {
-    let mut line = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        stream.read_exact(&mut byte)?;
-        line.push(byte[0]);
-        if line.ends_with(b"\r\n") || line.len() > 4096 {
-            break;
-        }
-    }
-    Ok(String::from_utf8_lossy(&line).to_string())
-}
-
-fn read_chunked_body(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
-    let mut body = Vec::new();
-    loop {
-        let size_line = read_line(stream)?;
-        let size_text = size_line.trim().split(';').next().unwrap_or("0");
-        let size = usize::from_str_radix(size_text, 16).unwrap_or(0);
-        if size == 0 {
-            // Consume optional trailers up to the empty line.
-            loop {
-                let trailer = read_line(stream)?;
-                if trailer == "\r\n" || trailer.is_empty() {
-                    break;
-                }
-            }
-            break;
-        }
-        let mut chunk = vec![0u8; size];
-        stream.read_exact(&mut chunk)?;
-        body.extend_from_slice(&chunk);
-        let mut crlf = [0u8; 2];
-        stream.read_exact(&mut crlf)?;
-    }
-    Ok(body)
 }
 
 // ---------------------------------------------------------------------------
@@ -552,25 +299,24 @@ fn sample_activity() -> Activity {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn worker_goes_live_uploads_images_and_clears() {
+fn worker_goes_live_sends_external_urls_and_clears() {
     let _lock = env_lock();
-    let http = MockHttp::start();
-    let discord = MockDiscord::start(Mode::Accept, http.base.clone());
+    let discord = MockDiscord::start(Mode::Accept);
     let _env = EndpointGuard::set(&discord.addr);
 
     let (handle, rx) = worker::spawn(|| {});
-    let image_url = format!("{}/image.png", http.base);
+    let image_url = "https://example.com/image.png".to_string();
     let activity = Activity {
         details: Some("Mocking Discord".into()),
         state: Some("In a test".into()),
         large_image: Some(image_url.clone()),
         large_text: Some("A test image".into()),
         small_image: Some(image_url.clone()),
-        small_text: Some("Same image, uploaded once".into()),
+        small_text: Some("Same image in both slots".into()),
         ..Activity::default()
     };
 
-    handle.apply(7, CLIENT_ID, activity, true);
+    handle.apply(7, CLIENT_ID, activity);
     let events = pump(&rx, Duration::from_secs(8), is_applied);
 
     assert!(
@@ -593,16 +339,15 @@ fn worker_goes_live_uploads_images_and_clears() {
         Some(WorkerEvent::Applied {
             request_id,
             client_id,
-            warnings,
         }) => {
             assert_eq!(*request_id, 7);
             assert_eq!(client_id, CLIENT_ID);
-            assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
         }
         other => panic!("expected Applied, got {other:?} (events: {events:?})"),
     }
 
-    // The activity that reached Discord has proxy paths, not original URLs.
+    // External image URLs are sent to Discord as-is; Discord's desktop client
+    // uploads them to its media proxy.
     let activity_sent = {
         let log = discord.log();
         assert_eq!(log.connections, 1, "worker should keep a single connection");
@@ -612,32 +357,12 @@ fn worker_goes_live_uploads_images_and_clears() {
     };
     assert_eq!(activity_sent["details"], "Mocking Discord");
     assert_eq!(activity_sent["state"], "In a test");
-    assert_eq!(activity_sent["assets"]["large_image"], ASSET_PATH);
+    assert_eq!(activity_sent["assets"]["large_image"], image_url);
     assert_eq!(activity_sent["assets"]["large_text"], "A test image");
-    assert_eq!(activity_sent["assets"]["small_image"], ASSET_PATH);
+    assert_eq!(activity_sent["assets"]["small_image"], image_url);
     assert_eq!(
         activity_sent["assets"]["small_text"],
-        "Same image, uploaded once"
-    );
-
-    // The same URL in both slots is downloaded and uploaded only once.
-    let records = http.records();
-    let downloads: Vec<_> = records.iter().filter(|r| r.path == "/image.png").collect();
-    let uploads: Vec<_> = records
-        .iter()
-        .filter(|r| r.path == "/external-assets")
-        .collect();
-    assert_eq!(downloads.len(), 1, "image should be downloaded once");
-    assert_eq!(downloads[0].method, "GET");
-    assert_eq!(uploads.len(), 1, "image should be uploaded once");
-    assert_eq!(uploads[0].method, "POST");
-    assert!(
-        uploads[0]
-            .headers
-            .get("content-type")
-            .is_some_and(|value| value.starts_with("multipart/form-data")),
-        "upload should be multipart: {:?}",
-        uploads[0].headers
+        "Same image in both slots"
     );
 
     // Clearing sends `activity: null`.
@@ -659,61 +384,13 @@ fn worker_goes_live_uploads_images_and_clears() {
 }
 
 #[test]
-fn worker_reports_image_failures_as_warnings_and_keeps_the_url() {
-    let _lock = env_lock();
-    let http = MockHttp::start();
-    // Point the media proxy at a port that is not listening so the upload fails.
-    let discord = MockDiscord::start(Mode::Accept, "http://127.0.0.1:1".into());
-    let _env = EndpointGuard::set(&discord.addr);
-
-    let (handle, rx) = worker::spawn(|| {});
-    let image_url = format!("{}/image.png", http.base);
-    let activity = Activity {
-        details: Some("Fallback test".into()),
-        large_image: Some(image_url.clone()),
-        ..Activity::default()
-    };
-
-    handle.apply(11, CLIENT_ID, activity, true);
-    let events = pump(&rx, Duration::from_secs(8), is_applied);
-    match events.last() {
-        Some(WorkerEvent::Applied {
-            request_id,
-            warnings,
-            ..
-        }) => {
-            assert_eq!(*request_id, 11);
-            assert_eq!(warnings.len(), 1, "expected one warning: {warnings:?}");
-            assert!(warnings[0].contains("Large image"), "{warnings:?}");
-            assert!(warnings[0].contains("original URL"), "{warnings:?}");
-        }
-        other => panic!("expected Applied with warnings, got {other:?} (events: {events:?})"),
-    }
-
-    let activity_sent = discord.log().activities[0].clone().expect("activity");
-    assert_eq!(
-        activity_sent["assets"]["large_image"], image_url,
-        "failed uploads should fall back to the original URL"
-    );
-    assert_eq!(
-        http.records()
-            .iter()
-            .filter(|r| r.path == "/image.png")
-            .count(),
-        1
-    );
-
-    shutdown_worker(&handle, &rx);
-}
-
-#[test]
 fn worker_stops_after_invalid_client_id() {
     let _lock = env_lock();
-    let discord = MockDiscord::start(Mode::RejectInvalidClient, "cdn.discordapp.com".into());
+    let discord = MockDiscord::start(Mode::RejectInvalidClient);
     let _env = EndpointGuard::set(&discord.addr);
 
     let (handle, rx) = worker::spawn(|| {});
-    handle.apply(1, CLIENT_ID, sample_activity(), false);
+    handle.apply(1, CLIENT_ID, sample_activity());
     let events = pump(&rx, Duration::from_secs(4), is_applied);
 
     assert!(
@@ -759,12 +436,12 @@ fn worker_stops_after_invalid_client_id() {
 #[test]
 fn worker_retries_after_a_dropped_connection() {
     let _lock = env_lock();
-    let discord = MockDiscord::start(Mode::DropFirstThenAccept, "cdn.discordapp.com".into());
+    let discord = MockDiscord::start(Mode::DropFirstThenAccept);
     let _env = EndpointGuard::set(&discord.addr);
 
     let (handle, rx) = worker::spawn(|| {});
     let started = Instant::now();
-    handle.apply(1, CLIENT_ID, sample_activity(), false);
+    handle.apply(1, CLIENT_ID, sample_activity());
 
     // First attempt: the mock drops the connection during the handshake.
     let first = pump(&rx, Duration::from_secs(5), is_applied);
@@ -807,12 +484,12 @@ fn worker_retries_after_a_dropped_connection() {
     );
 
     // The GUI resends the activity once it sees Connected; do the same here.
-    handle.apply(2, CLIENT_ID, sample_activity(), false);
+    handle.apply(2, CLIENT_ID, sample_activity());
     let third = pump(&rx, Duration::from_secs(5), is_applied);
     assert!(
         third.iter().any(|event| matches!(
             event,
-            WorkerEvent::Applied { request_id: 2, client_id, warnings } if client_id == CLIENT_ID && warnings.is_empty()
+            WorkerEvent::Applied { request_id: 2, client_id } if client_id == CLIENT_ID
         )),
         "second apply should succeed: {third:?}"
     );

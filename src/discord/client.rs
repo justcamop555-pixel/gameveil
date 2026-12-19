@@ -170,8 +170,10 @@ impl RpcClient {
             .send(OP_HANDSHAKE, &payload)
             .map_err(|err| RpcFailure::lost(self.frame_error(err)))?;
 
+        let deadline = std::time::Instant::now() + HANDSHAKE_TIMEOUT;
         loop {
-            let Some(frame) = self.recv(HANDSHAKE_TIMEOUT)? else {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let Some(frame) = self.recv(remaining)? else {
                 return Err(RpcFailure::lost(RpcErrorKind::Timeout));
             };
             match frame.opcode {

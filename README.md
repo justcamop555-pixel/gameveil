@@ -34,7 +34,7 @@ GameVeil is a small, open-source "presence studio": describe what you want Disco
 - [Built-in templates](#built-in-templates)
 - [Settings](#settings)
 - [How activity data is displayed](#how-activity-data-is-displayed)
-- [Images and the media proxy](#images-and-the-media-proxy)
+- [Images and artwork](#images-and-artwork)
 - [Data storage](#data-storage)
 - [Troubleshooting](#troubleshooting)
 - [Limitations and notes](#limitations-and-notes)
@@ -58,14 +58,14 @@ GameVeil is a small, open-source "presence studio": describe what you want Disco
   - **Party**: current / max size and an optional party ID (generated automatically when empty).
   - **Up to two buttons** with labels and URLs.
   - **Member-list display**: automatic, state, or details.
-- **External image proxying**: http(s) image URLs are downloaded (up to 8 MiB) and uploaded through Discord's media proxy so they render in Rich Presence. Duplicate URLs within an activity are uploaded once, and failures fall back to the original URL with a warning.
+- **External image URLs**: paste an `http(s)://` image link and GameVeil sends it in the activity payload; Discord's desktop client proxies it through its own media proxy using your logged-in session. No image downloading or uploading happens inside GameVeil.
 - **Profiles**: create, edit, delete, save and organise multiple activities. Everything is stored as readable JSON on your machine.
 - **Six ready-made templates** to start from: Helldivers 2, Spotify, Stellaris, Visual Studio Code, Lichess and Movie Night. Templates are added as editable profiles and reuse your Application ID if you already entered one.
 - **Reliable session handling**: automatic reconnect with exponential backoff, automatic re-apply after a connection drop, optional "Resume last activity on launch", and a retry button.
 - **Live preview and validation**: see the card and catch problems (placeholder ID, too-long fields, bad URLs, party size issues, …) before going live.
 - **Headless CLI**: `list`, `validate`, `apply`, `doctor`, plus `--dry-run` JSON output, per-invocation overrides and custom data directories. Control-C cleanly clears the activity and exits.
 - **Polished desktop experience**: bundled Inter and JetBrains Mono fonts, custom icon, Windows version metadata, unsaved-changes prompts, confirmations, keyboard shortcut (`Ctrl+S`) and toast notifications.
-- **Tested**: unit tests plus end-to-end tests that drive the real worker, framing, handshake, image upload and cleanup against a loopback mock Discord peer — no Discord installation required to run them.
+- **Tested**: unit tests plus end-to-end tests that drive the real worker, framing, handshake, activity payloads and cleanup against a loopback mock Discord peer — no Discord installation required to run them.
 
 ## Screenshots
 
@@ -127,7 +127,7 @@ Important details:
 - **Profile name vs. displayed title.** The profile name (for example "Helldivers 2") is a GameVeil label used in the sidebar and the preview. On stock Discord the title above your activity comes from the Discord Application's name. The editor and preview say so when you use the example ID.
 - **The example ID.** Built-in profiles and templates use the placeholder `1300000000000000100`. GameVeil refuses to go live with it and offers to help you enter a real ID. **Go Live** opens the "Use your own Discord application" dialog when the current Application ID is missing or is still the placeholder.
 - **Name override (Vencord/Equicord only).** Some modded clients support a custom `name` field in the activity payload. Enable **Settings → Send activity name override** to reveal an optional **Activity name override** field and send it. Stock Discord ignores or rejects this field, so it is off by default.
-- **Your ID stays local.** Application IDs are public identifiers, but treat your Discord account and any tokens as private. GameVeil only talks to the local Discord client and to the image URLs / Discord media proxy needed for external images.
+- **Your ID stays local.** Application IDs are public identifiers, but treat your Discord account and any tokens as private. GameVeil only talks to the local Discord client; it never asks for your Discord token.
 
 ## Using the desktop app
 
@@ -138,11 +138,11 @@ Run `gameveil` with no arguments to open the window (or `gameveil --data-dir <DI
    - **Discord application** — Application ID, profile name, and (if enabled) an activity name override. The warning banner appears while the example ID is in use; **Use my ID** opens a guided dialog.
    - **Activity** — choose Playing / Listening to / Watching / Competing in, then set **Details** and **State**. Character counters show the Discord limits.
    - **Timer** — choose **No timer**, **Elapsed** or **Countdown**, then set when it started or how long it should last. Quick chips set common durations. Countdowns resume sensibly if they would otherwise have already expired.
-   - **Artwork** — Large image / Small image can be an Art Asset key (`hero`) or an external image URL (`https://…`), each with hover text. External URLs are proxied when you go live (see [Images and the media proxy](#images-and-the-media-proxy)).
+   - **Artwork** — Large image / Small image can be an Art Asset key (`hero`) or an external image URL (`https://…`), each with hover text. External URLs are proxied by Discord's desktop client when you go live (see [Images and artwork](#images-and-artwork)).
    - **Party & buttons** — toggle "In a party", set current/max players, and optionally a party ID (leave it blank to generate one each time you go live). Add up to two buttons.
    - **Discord display** — what the member list shows beside your name (details, state or just the app name).
 3. **Watch the preview column.** The Discord-style card updates as you type. The **Activity check** lists anything that would block or degrade going live; **Review** means there are notes but no hard errors.
-4. **Go Live.** GameVeil connects to Discord, uploads external images (if proxying is on), and sends `SET_ACTIVITY`. The sidebar shows the connection and account; the header shows **Live on Discord** with **Stop** available.
+4. **Go Live.** GameVeil connects to Discord and sends `SET_ACTIVITY` (including any external image URLs, which Discord proxies itself). The sidebar shows the connection and account; the header shows **Live on Discord** with **Stop** available.
 5. **Edit while live.** The header turns **Save** into a normal action and offers **Update presence** when the draft differs from what is live. Saving alone does not push changes to Discord — click Update presence to send them.
 6. **Stop** clears the activity on Discord and disconnects. Closing the window does the same during shutdown.
 
@@ -179,7 +179,6 @@ gameveil [--data-dir <DIR>] [COMMAND]
 | Option | Description |
 | --- | --- |
 | `--client-id <ID>` | Use this Discord Application ID instead of the profile's (useful for profiles still on the example ID) |
-| `--no-proxy` | Skip uploading external images; send URLs as-is |
 | `--name-override` | Send the profile's name override (Vencord/Equicord only) |
 | `--dry-run` | Print the activity JSON that would be sent and exit without connecting |
 
@@ -211,7 +210,7 @@ gameveil --data-dir ./dev-profiles list
 
 Behaviour notes:
 
-- CLI `apply` prints warnings for images that could not be proxied and continues with the original URL.
+- External image URLs are passed through unchanged; Discord's desktop client uploads them to its media proxy using your logged-in session.
 - On Ctrl+C it sends a null activity, closes the pipe and exits with status 0. If the activity is rejected, it reports Discord's reason and exits non-zero. `validate` checks are applied before connecting (including the placeholder-ID check).
 - `doctor` does not set an activity; it only performs the handshake and closes the connection. If `--client-id` is omitted it tries `GAMEVEIL_CLIENT_ID`, then the first saved profile with a valid non-example ID.
 - The global `--data-dir` option can also be set with the `GAMEVEIL_DATA_DIR` environment variable; it applies to the GUI as well (the GUI reads/writes the same store).
@@ -229,7 +228,7 @@ All six start with the placeholder Application ID; replace it with yours before 
 | **Lichess** | Competing in | Party 1/2, large external artwork with hover text |
 | **Movie Night** | Watching | Details/state, large external artwork with hover text |
 
-Template artwork uses public image URLs and is only a starting point; for the most reliable results upload your own Art Assets to your Discord Application and use their keys.
+Template artwork uses public image URLs and is only a starting point; for the most reliable results upload your own Art Assets to your Discord Application and use their keys. Profiles created by older GameVeil versions that still point at the removed Imgur template images are repaired automatically when loaded.
 
 ## Settings
 
@@ -239,7 +238,6 @@ Open **Settings** in the bottom-left of the sidebar. Changes are saved automatic
 | --- | --- | --- |
 | **Reconnect automatically** | On | While live, keep retrying and restore the activity if Discord disconnects or restarts. When off, a lost connection stops the activity. |
 | **Resume last activity on launch** | Off | Go live with the selected profile as soon as the app starts. |
-| **Proxy external images** | On | Download `http(s)://` image URLs and upload them through Discord's media proxy when going live. Turn off to send URLs as-is. |
 | **Send activity name override** | Off | Send the optional `name` field and show the Activity name override field. Only clients such as Vencord/Equicord display it; stock Discord shows the Application's name. |
 
 Settings also show the current data directory with an **Open data folder** button, the app version, license, and a link to the source repository.
@@ -252,19 +250,14 @@ Settings also show the current data directory with an **Open data folder** butto
 - **Inputs are trimmed and clamped** when saving; overlong text is truncated safely on character boundaries rather than splitting multi-byte characters.
 - **The preview is an approximation** of Discord's card. Discord's exact layout varies by client version and platform; member-list display and the activity type may render differently in different Discord clients.
 
-## Images and the media proxy
+## Images and artwork
 
-Discord's Rich Presence can show two things as artwork:
+Discord's Rich Presence can show two kinds of artwork:
 
-1. **Application Art Assets** — upload images to your application in the Developer Portal and reference them by key. This is the most reliable option and needs no upload during go-live.
-2. **External image URLs** — paste an `http(s)://` link. On the RPC path Discord expects the client to upload such images to its media proxy; it does not fetch arbitrary URLs itself. GameVeil handles this for you:
-   - When going live with **Proxy external images** on, it downloads the image (following redirects, up to 8 MiB), detects the content type from the file bytes (PNG, JPEG, GIF, WebP, …) and POSTs it as multipart form data to `https://{cdn_host}/external-assets` with the `client_id` and a 32-character hex hash.
-   - The returned `mp:…` path replaces the URL in the activity payload.
-   - The same URL used for both large and small images is uploaded once.
-   - If a download or upload fails, the original URL is kept and a warning is shown: the activity still goes live, and the toast/CLI output tells you what happened. Some Discord clients may not render a raw URL.
-   - The `cdn_host` comes from Discord's `READY` event (normally `cdn.discordapp.com`). GameVeil's tests point it at a local mock server to verify the full upload path without touching Discord.
+1. **Application Art Assets** — upload images to your application in the Developer Portal and reference them by key (for example `hero`). This is the most reliable option.
+2. **External image URLs** — paste a public `http(s)://` link. GameVeil sends the URL unchanged in the activity payload; the Discord desktop client recognises it and uploads it to Discord's media proxy using your logged-in session, then displays it as `mp:…`. GameVeil itself never downloads or uploads images and never needs your Discord token.
 
-External images require network access from your machine. For a fully offline-friendly profile, use uploaded Art Assets instead.
+Because Discord fetches external images itself, the URL must be publicly reachable and still exist. Removed Imgur images, private links, login walls, or hosts that block Discord's proxy will not render. For a fully reliable, offline-friendly profile, use uploaded Art Assets instead.
 
 ## Data storage
 
@@ -281,9 +274,9 @@ Override it with `--data-dir <DIR>` or the `GAMEVEIL_DATA_DIR` environment varia
 Inside the folder:
 
 - `profiles/<id>.json` — one readable JSON file per profile. Unknown fields are ignored and missing fields get sensible defaults, so it is safe to hand-edit while GameVeil is closed (the GUI clamps invalid values when loading). Corrupt files are skipped rather than crashing the app.
-- `settings.json` — the four settings above plus the selected profile id, so the app reopens where you left off.
+- `settings.json` — the three settings above plus the selected profile id, so the app reopens where you left off.
 
-Writes are atomic (temporary file then rename) so an interrupted save does not leave a half-written profile. No telemetry, analytics, or network calls happen except when you go live and external image proxying or the Discord IPC connection itself needs them.
+Writes are atomic (temporary file then rename) so an interrupted save does not leave a half-written profile. GameVeil makes no telemetry, analytics, or HTTP requests of its own; it only talks to the local Discord desktop client over IPC. External image URLs are handed to Discord, which fetches them for display.
 
 ## Troubleshooting
 
@@ -294,7 +287,8 @@ Writes are atomic (temporary file then rename) so an interrupted save does not l
 | `Discord closed the connection (code 4000): Invalid Client ID — the Application ID was rejected…` | The Application ID is not valid or the application was deleted. Copy the ID from the Developer Portal's General Information page. |
 | `Discord error 4000: Invalid Payload — Discord rejected the payload…` | Discord rejected a field. Try removing buttons or external images, check that the party size is valid, and make sure the image URLs are real `http(s)` URLs. |
 | Activity is live but friends see the wrong name/icon | Stock Discord shows the Discord Application's name and icon. Use your own Application ID with the desired name/icon, or use a client that supports the name override. |
-| Activity is live but artwork is missing | Art Asset keys must exist on your application (and finish processing) before use. For external URLs keep image proxying enabled and watch for the warning toast; try an Art Asset instead. |
+| Activity is live but artwork is missing | Art Asset keys must exist on your application (and finish processing) before use. External URLs are fetched by Discord itself, so make sure the link is public and the image has not been removed (Imgur's `removed.png` placeholder will not display). Try an Art Asset instead. |
+| Discord shows "Unable to load parts of profile" | This toast comes from Discord, not GameVeil. Discord's log shows its own profile request being rate limited (`GET /users/…/profile [429]`) while the profile popout retries. Wait for the rate limit to reset or restart Discord. If it keeps happening, temporarily disable client mods such as BetterDiscord and try again. |
 | Status says "Discord unavailable — Retrying automatically…" | Discord closed the connection. GameVeil is retrying every few seconds; start/open Discord and it will reconnect and re-apply automatically. Use **Retry now** to try immediately. |
 | "Not connected — See details" after a rejection | Hover the connection card to see Discord's error. Fix the Application ID or settings and press **Go Live** again. |
 | A profile I edited by hand shows up with defaults | Unknown fields are dropped and missing fields use defaults; invalid values are clamped. Check `gameveil validate <PROFILE>` for limits. |
@@ -326,8 +320,8 @@ cargo build --release
 
 The test suite has two layers:
 
-- **Unit tests** (`src/**`) cover the framing/protocol, RPC client state machine (using an in-memory fake peer), activity payload serialisation, image proxying helpers, profile validation and clamping, store persistence and template contents.
-- **Integration tests** (`tests/ipc_e2e.rs`) start a mock Discord peer over TCP and a mock media proxy/image host over HTTP, then drive the real `worker` thread through the real transport. They verify going live (including image download → upload → `mp:` path rewriting → `SET_ACTIVITY`), warning/fallback behaviour, permanent rejection of an invalid Application ID without retry loops, automatic reconnect after a dropped connection, and stopping (null activity + clean close).
+- **Unit tests** (`src/**`) cover the framing/protocol, RPC client state machine (using an in-memory fake peer), activity payload serialisation, profile validation and clamping, store persistence and template contents.
+- **Integration tests** (`tests/ipc_e2e.rs`) start a mock Discord peer over TCP and drive the real `worker` thread through the real transport. They verify going live (including passing external image URLs unchanged in `SET_ACTIVITY`), permanent rejection of an invalid Application ID without retry loops, automatic reconnect after a dropped connection, and stopping (null activity + clean close).
 
 ### Developer environment variables and test hooks
 
@@ -337,7 +331,7 @@ The test suite has two layers:
 | `GAMEVEIL_CLIENT_ID` | `gameveil doctor` | Fallback Application ID when `--client-id` is omitted |
 | `GAMEVEIL_IPC_ENDPOINT` | transport | Override Discord endpoint discovery. `tcp://host:port` speaks the RPC protocol over TCP; any other value is treated as a named-pipe path (Windows) or Unix socket path. Used by the integration tests with a loopback mock peer. |
 
-For a manual GUI smoke test without Discord you can run a small mock peer that accepts the handshake, returns a `READY` frame with a `cdn_host` pointing at a local HTTP upload endpoint, and prints received `SET_ACTIVITY` payloads — that is exactly what the integration test harness does.
+For a manual GUI smoke test without Discord you can run a small mock peer that accepts the handshake, returns a `READY` frame, and prints received `SET_ACTIVITY` payloads — that is exactly what the integration test harness does.
 
 ### Project layout
 
@@ -354,10 +348,9 @@ src/
   worker.rs        background presence worker (connect/retry/apply/clear)
   discord/
     protocol.rs    IPC frame format, opcodes, payload builders, error explanations
-    transport.rs   platform sockets/pipes, reader thread, endpoint override
+    transport.rs   platform sockets/pipes (overlapped I/O on Windows), reader thread, endpoint override
     client.rs      handshake, SET_ACTIVITY, clear, ping/pong, timeouts, errors
     activity.rs    Activity struct → Discord JSON
-    images.rs      external image download/upload (Discord media proxy)
   gui/
     mod.rs         app state, actions, worker event handling, header, layout
     sidebar.rs     brand, profile list, connection card
@@ -385,6 +378,6 @@ Please open an issue to discuss larger changes first. Be kind and constructive; 
 
 GameVeil is released under the [MIT License](LICENSE).
 
-- Built with [Rust](https://www.rust-lang.org/), [eframe/egui](https://github.com/emilk/egui), [clap](https://github.com/clap-rs/clap), [serde](https://serde.rs/), [ureq](https://github.com/algesten/ureq), [image](https://github.com/image-rs/image), [rfd](https://github.com/PolyMeilex/rfd), and [winresource](https://github.com/BenjaminRi/winresource).
+- Built with [Rust](https://www.rust-lang.org/), [eframe/egui](https://github.com/emilk/egui), [clap](https://github.com/clap-rs/clap), [serde](https://serde.rs/), [image](https://github.com/image-rs/image), [windows-sys](https://github.com/microsoft/windows-rs), and [winresource](https://github.com/BenjaminRi/winresource).
 - Bundled fonts: **Inter** (SIL Open Font License 1.1) and **JetBrains Mono** (SIL Open Font License 1.1). Their license files live beside the font files in `assets/fonts/`.
 - Discord Rich Presence is a feature of Discord; GameVeil is an independent project and is not affiliated with or endorsed by Discord Inc.

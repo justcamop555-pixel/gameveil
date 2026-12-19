@@ -337,7 +337,7 @@ fn paint_art(painter: &Painter, art_rect: egui::Rect, profile: &Profile, title: 
 }
 
 /// Warnings that are not hard validation errors but should be surfaced.
-pub fn notices(profile: &Profile, settings: &Settings) -> Vec<String> {
+pub fn notices(profile: &Profile) -> Vec<String> {
     let mut notices = Vec::new();
     if profile.client_id.trim() == DEFAULT_CLIENT_ID {
         notices.push(
@@ -345,26 +345,11 @@ pub fn notices(profile: &Profile, settings: &Settings) -> Vec<String> {
                 .to_owned(),
         );
     }
-    let has_external = [&profile.large_image, &profile.small_image]
-        .iter()
-        .any(|value| crate::discord::images::is_http_url(value));
-    if has_external && !settings.proxy_images {
-        notices.push(
-            "Image proxying is off. If an external image URL doesn't show up in Discord, turn proxying on in Settings."
-                .to_owned(),
-        );
-    }
     notices
 }
 
 /// The "Activity check" panel below the preview card.
-pub fn check_card(
-    ui: &mut Ui,
-    profile: &Profile,
-    settings: &Settings,
-    issues: &[String],
-    notices: &[String],
-) {
+pub fn check_card(ui: &mut Ui, _profile: &Profile, issues: &[String], notices: &[String]) {
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0_f32, BORDER))
@@ -416,28 +401,6 @@ pub fn check_card(
                     "Everything looks good — this activity is ready for Discord.",
                     TEXT_SOFT,
                 );
-            }
-
-            let has_external = [&profile.large_image, &profile.small_image]
-                .iter()
-                .any(|value| crate::discord::images::is_http_url(value));
-            if has_external && settings.proxy_images {
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());
-                    widgets::paint_dot(ui.painter(), dot_rect.center(), 3.0, INFO);
-                    ui.add(
-                        Label::new(
-                            RichText::new(
-                                "External images are uploaded through Discord when you go live.",
-                            )
-                            .font(regular(12.0))
-                            .color(MUTED),
-                        )
-                        .wrap(),
-                    );
-                });
             }
         });
 }
@@ -521,16 +484,13 @@ mod tests {
     }
 
     #[test]
-    fn notices_cover_placeholder_and_proxy() {
-        let mut settings = Settings::default();
+    fn notices_cover_placeholder() {
         let mut p = Profile::new("x");
         p.client_id = DEFAULT_CLIENT_ID.into();
         p.large_image = "https://example.com/a.png".into();
-        assert_eq!(notices(&p, &settings).len(), 1);
-        settings.proxy_images = false;
-        assert_eq!(notices(&p, &settings).len(), 2);
+        assert_eq!(notices(&p).len(), 1);
         p.buttons.push(Button::default());
         // no additional notice for buttons
-        assert_eq!(notices(&p, &settings).len(), 2);
+        assert_eq!(notices(&p).len(), 1);
     }
 }
