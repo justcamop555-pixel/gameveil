@@ -17,6 +17,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use gameveil::discord::RpcClient;
 use gameveil::discord::activity::Activity;
 use gameveil::discord::protocol::{OP_CLOSE, OP_FRAME, OP_HANDSHAKE, read_frame, write_frame};
 use gameveil::discord::transport::Transport;
@@ -29,6 +30,9 @@ use windows_sys::Win32::System::Pipes::{
 };
 
 const CLIENT_ID: &str = "1300000000000000100";
+
+// The endpoint override is process-global, so tests in this binary take turns.
+static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Default)]
 struct ServerLog {
@@ -195,6 +199,9 @@ fn spawn_pipe_server(
 
 #[test]
 fn worker_talks_to_discord_over_a_named_pipe() {
+    let _lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let pipe_name = format!(
         r"\\.\pipe\gameveil-test-{}-{}",
         std::process::id(),
@@ -257,4 +264,97 @@ fn worker_talks_to_discord_over_a_named_pipe() {
     assert_eq!(sent["details"], "Named pipe test");
     assert_eq!(sent["assets"]["large_image"], image_url);
     assert_eq!(log.activities[1], None, "stop should send null activity");
+}
+
+fn spawn_closing_pipe_server(
+    pipe_name: String,
+) -> (
+    mpsc::Receiver<()>,
+    mpsc::Receiver<()>,
+    std::thread::JoinHandle<()>,
+) {
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (closed_tx, closed_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let wide: Vec<u16> = OsStr::new(&pipe_name)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 string.
+        let pipe: HANDLE = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_ne!(pipe, INVALID_HANDLE_VALUE, "CreateNamedPipeW failed");
+        let _ = ready_tx.send(());
+        // SAFETY: the handle is valid and owned by this thread from here on.
+        let mut file = unsafe { File::from_raw_handle(pipe as RawHandle) };
+        // SAFETY: blocking ConnectNamedPipe is fine on this dedicated thread.
+        unsafe {
+            ConnectNamedPipe(pipe, std::ptr::null_mut());
+        }
+        let Ok(handshake) = read_frame(&mut file) else {
+            return;
+        };
+        if handshake.opcode != OP_HANDSHAKE {
+            return;
+        }
+        let ready = json!({
+            "cmd": "DISPATCH",
+            "evt": "READY",
+            "data": {
+                "v": 1,
+                "config": {"cdn_host": "cdn.discordapp.com"},
+                "user": {"id": "900000000000000001", "username": "pipeuser"}
+            }
+        });
+        if write_frame(&mut file, OP_FRAME, &ready.to_string()).is_err() {
+            return;
+        }
+        // Wait for the client to close the pipe (or send OP_CLOSE).
+        loop {
+            match read_frame(&mut file) {
+                Ok(frame) if frame.opcode == OP_CLOSE => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        let _ = closed_tx.send(());
+    });
+    (ready_rx, closed_rx, handle)
+}
+
+#[test]
+fn dropping_a_client_closes_the_named_pipe() {
+    let _lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let pipe_name = format!(
+        r"\\.\pipe\gameveil-drop-{}-{}",
+        std::process::id(),
+        gameveil::profile::unix_ms()
+    );
+    let (ready_rx, closed_rx, server) = spawn_closing_pipe_server(pipe_name.clone());
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("mock pipe server did not start");
+    let _env = EndpointGuard::set(&pipe_name);
+
+    let client = RpcClient::connect(CLIENT_ID).expect("handshake over named pipe");
+    assert_eq!(client.ready().username.as_deref(), Some("pipeuser"));
+    // Dropping without calling close() must still cancel the reader thread and
+    // release the pipe handle instead of leaking them.
+    drop(client);
+    closed_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("dropping the client should close the named pipe");
+    server.join().expect("mock pipe server panicked");
 }

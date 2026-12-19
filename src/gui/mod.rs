@@ -8,7 +8,7 @@ mod theme;
 mod widgets;
 
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -510,12 +510,16 @@ impl GameVeilApp {
     }
 
     fn stop_live(&mut self, notify: bool) {
-        if matches!(self.pending, Some(PendingRequest::Apply { .. })) {
+        if matches!(self.pending, Some(PendingRequest::Clear { .. })) {
             return;
         }
-        if self.desired_live.is_none() && !self.live_applied {
+        let apply_in_flight = matches!(self.pending, Some(PendingRequest::Apply { .. }));
+        if !apply_in_flight && self.desired_live.is_none() && !self.live_applied {
             return;
         }
+        // If an apply is still in flight, queue the clear right behind it: the
+        // worker handles commands in order, and replacing `pending` makes the
+        // GUI ignore the old apply's result.
         self.desired_live = None;
         self.live_applied = false;
         let request_id = self.new_request_id();
@@ -691,15 +695,19 @@ impl GameVeilApp {
                             format!("Discord connection failed: {message}"),
                         );
                     }
-                } else if self.desired_live.is_some() && !self.settings.auto_reconnect {
-                    // Reconnecting is disabled: drop the desired activity.
-                    self.desired_live = None;
+                } else if !self.settings.auto_reconnect {
+                    // Reconnecting is disabled: stop any background retry too,
+                    // not just a live activity.
+                    let had_activity = self.desired_live.take().is_some();
                     self.live_applied = false;
                     self.worker.disconnect();
-                    self.set_toast(
-                        ToastKind::Warning,
-                        "Connection to Discord was lost, so the activity was stopped.",
-                    );
+                    self.connection = ConnectionState::Disconnected;
+                    if had_activity {
+                        self.set_toast(
+                            ToastKind::Warning,
+                            "Connection to Discord was lost, so the activity was stopped.",
+                        );
+                    }
                 } else if self.live_applied || was_connected {
                     self.live_applied = false;
                 }
@@ -1296,8 +1304,21 @@ impl eframe::App for GameVeilApp {
 
 impl Drop for GameVeilApp {
     fn drop(&mut self) {
-        // Clears the activity and closes the IPC connection if still connected.
+        // Clear the activity and close the IPC connection, waiting briefly so
+        // the clear frame reaches Discord before the process exits.
         self.worker.shutdown();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            match self
+                .events
+                .recv_timeout(remaining.min(Duration::from_millis(100)))
+            {
+                Ok(WorkerEvent::State(ConnectionState::Disconnected)) => break,
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
     }
 }
 

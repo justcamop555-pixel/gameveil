@@ -2,8 +2,8 @@
 //!
 //! The GUI never talks to Discord directly. It owns a [`WorkerHandle`] and
 //! sends commands; the worker thread owns the IPC connection, keeps it alive
-//! (with automatic reconnects while a client id is selected), uploads external
-//! images and reports outcomes as [`WorkerEvent`]s.
+//! (with automatic reconnects while a client id is selected), sends activities
+//! and reports outcomes as [`WorkerEvent`]s.
 //!
 //! Keeping the socket on its own thread means a slow or absent Discord can
 //! never freeze the UI.
@@ -122,7 +122,7 @@ impl WorkerHandle {
         });
     }
 
-    /// Clear the current activity, keeping the connection open.
+    /// Clear the current activity and close the connection.
     pub fn clear(&self, request_id: u64) {
         let _ = self.tx.send(Command::Clear { request_id });
     }
@@ -190,7 +190,10 @@ impl Worker {
             match self.rx.recv_timeout(timeout) {
                 Ok(Command::Shutdown) => {
                     self.close_current();
-                    self.set_state(ConnectionState::Disconnected);
+                    self.state = ConnectionState::Disconnected;
+                    // Emit unconditionally so a GUI waiting for clean shutdown
+                    // does not have to time out when no connection was open.
+                    self.emit(WorkerEvent::State(ConnectionState::Disconnected));
                     break;
                 }
                 Ok(command) => self.handle_command(command),
@@ -414,6 +417,19 @@ impl Worker {
                 let message = failure.to_string();
                 if connection_lost {
                     self.connection_lost(failure);
+                } else {
+                    // Discord rejected the command or did not answer in time
+                    // while the connection stayed open. A previous activity may
+                    // still be showing, so drop the connection (Discord clears
+                    // the presence when the IPC session ends) and stop trying
+                    // to keep this client id connected in the background.
+                    if let Some(mut client) = self.client.take() {
+                        client.close();
+                    }
+                    self.desired = None;
+                    self.retry_at = None;
+                    self.backoff = RETRY_INITIAL;
+                    self.set_state(ConnectionState::Disconnected);
                 }
                 self.emit(WorkerEvent::ApplyFailed {
                     request_id,

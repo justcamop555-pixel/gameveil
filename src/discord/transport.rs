@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::net::TcpStream;
 use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use super::protocol::{Frame, FrameError, read_frame};
@@ -20,17 +21,26 @@ pub struct Transport {
     incoming: mpsc::Receiver<Result<Frame, FrameError>>,
     queued: VecDeque<Frame>,
     endpoint: String,
+    reader: Option<JoinHandle<()>>,
 }
 
 /// Minimal bidirectional byte stream.
 pub trait IoStream: std::io::Read + std::io::Write + Send {
     /// Duplicate the underlying socket handle for the reader thread.
     fn try_clone_stream(&self) -> std::io::Result<Box<dyn IoStream>>;
+
+    /// Abort pending I/O so the reader thread can exit when the transport is
+    /// dropped. Must be safe to call while another thread is blocked reading.
+    fn shutdown(&self);
 }
 
 impl IoStream for TcpStream {
     fn try_clone_stream(&self) -> std::io::Result<Box<dyn IoStream>> {
         Ok(Box::new(self.try_clone()?))
+    }
+
+    fn shutdown(&self) {
+        let _ = TcpStream::shutdown(self, std::net::Shutdown::Both);
     }
 }
 
@@ -83,7 +93,7 @@ impl Transport {
     ) -> Result<Option<Transport>, TransportError> {
         let read_half = inner.try_clone_stream()?;
         let (tx, rx) = mpsc::channel();
-        std::thread::Builder::new()
+        let reader = std::thread::Builder::new()
             .name("gameveil-ipc-reader".into())
             .spawn(move || {
                 let mut reader = read_half;
@@ -107,6 +117,7 @@ impl Transport {
             incoming: rx,
             queued: VecDeque::new(),
             endpoint,
+            reader: Some(reader),
         }))
     }
 
@@ -155,8 +166,22 @@ impl Transport {
             incoming: frame_rx,
             queued: VecDeque::new(),
             endpoint: "fake".into(),
+            reader: None,
         };
         (transport, FakeDiscord { frame_tx, out_rx })
+    }
+}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        // Wake the reader thread (cancelling an overlapped read on Windows or
+        // shutting down the Unix socket) and wait for it to release its cloned
+        // handle. Without this, a transport dropped after an error or timeout
+        // would leak both a thread and an open Discord IPC connection.
+        self.inner.shutdown();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
     }
 }
 
@@ -221,6 +246,8 @@ impl IoStream for SinkStream {
     fn try_clone_stream(&self) -> std::io::Result<Box<dyn IoStream>> {
         Err(std::io::Error::other("fake stream cannot be cloned"))
     }
+
+    fn shutdown(&self) {}
 }
 
 /// Errors that can happen while looking for or using the IPC socket.
@@ -276,6 +303,10 @@ mod imp {
         fn try_clone_stream(&self) -> std::io::Result<Box<dyn super::IoStream>> {
             Ok(Box::new(self.try_clone()?))
         }
+
+        fn shutdown(&self) {
+            let _ = self.0.shutdown(std::net::Shutdown::Both);
+        }
     }
 
     impl Read for Stream {
@@ -298,7 +329,12 @@ mod imp {
     pub(super) fn connect_path(path: &str) -> Result<Stream, TransportError> {
         match UnixStream::connect(path) {
             Ok(stream) => Ok(Stream(stream)),
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
                 Err(TransportError::BusyOrDenied)
             }
             Err(err) => Err(TransportError::Io(err)),
@@ -307,22 +343,29 @@ mod imp {
 
     pub(super) fn connect() -> Result<Option<(String, Stream)>, TransportError> {
         // Discord resolves the socket directory in this order on Linux/macOS.
-        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut roots: Vec<PathBuf> = Vec::new();
         for var in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
             if let Some(value) = std::env::var_os(var).filter(|v| !v.is_empty()) {
-                dirs.push(PathBuf::from(value));
+                roots.push(PathBuf::from(value));
             }
         }
-        dirs.push(PathBuf::from("/tmp"));
-        // Snap-packaged Discord uses its own private runtime directory.
+        roots.push(PathBuf::from("/tmp"));
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for root in &roots {
+            dirs.push(root.clone());
+            // Snap-packaged Discord exposes its socket inside snap.discord.
+            dirs.push(root.join("snap.discord"));
+            // Flatpak Discord (com.discordapp.Discord) exposes its socket in
+            // its per-app XDG runtime directory.
+            dirs.push(root.join("app/com.discordapp.Discord"));
+        }
+        // Keep the historical root/per-user locations as fallbacks.
         dirs.push(PathBuf::from("/run/user/0/snap.discord"));
         if let Some(home) = std::env::var_os("HOME") {
-            // Flatpak Discord (com.discordapp.Discord) runs in its own sandbox and
-            // exposes its socket through the host's XDG runtime directory under
-            // the ".flatpak" symlink.
             dirs.push(PathBuf::from(home).join(".flatpak/run/com.discordapp.Discord"));
         }
 
+        let mut denied = false;
         for dir in dirs {
             for n in 0..ENDPOINT_COUNT {
                 let name = format!("discord-ipc-{n}");
@@ -332,15 +375,28 @@ mod imp {
                 }
                 match UnixStream::connect(&path) {
                     Ok(stream) => return Ok(Some((name, Stream(stream)))),
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        return Err(TransportError::BusyOrDenied);
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        if err.kind() == std::io::ErrorKind::PermissionDenied {
+                            denied = true;
+                        } else {
+                            return Err(TransportError::BusyOrDenied);
+                        }
                     }
                     // Stale socket or a sandbox that hides the path: keep looking.
                     Err(_) => continue,
                 }
             }
         }
-        Ok(None)
+        if denied {
+            Err(TransportError::BusyOrDenied)
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -363,7 +419,9 @@ mod imp {
         CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, ReadFile, WriteFile,
     };
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    };
 
     use super::{ENDPOINT_COUNT, TransportError};
 
@@ -381,13 +439,18 @@ mod imp {
     /// Overlapped operations let the reader wait while frames are written.
     pub(super) struct Stream {
         file: Arc<File>,
+        /// Signalled by `shutdown` so a reader that is between overlapped
+        /// reads notices the cancellation instead of issuing a fresh ReadFile
+        /// after `CancelIoEx` already ran.
+        cancel: Arc<Event>,
     }
 
     impl Stream {
-        fn new(file: File) -> Self {
-            Self {
+        fn new(file: File) -> io::Result<Self> {
+            Ok(Self {
                 file: Arc::new(file),
-            }
+                cancel: Arc::new(Event::new()?),
+            })
         }
 
         fn handle(&self) -> HANDLE {
@@ -399,6 +462,7 @@ mod imp {
         fn clone(&self) -> Self {
             Self {
                 file: Arc::clone(&self.file),
+                cancel: Arc::clone(&self.cancel),
             }
         }
     }
@@ -406,6 +470,16 @@ mod imp {
     impl super::IoStream for Stream {
         fn try_clone_stream(&self) -> io::Result<Box<dyn super::IoStream>> {
             Ok(Box::new(self.clone()))
+        }
+
+        fn shutdown(&self) {
+            // SAFETY: the event and pipe handles are valid while `self` is
+            // alive. Signalling the event covers the race where the reader has
+            // not yet issued ReadFile; CancelIoEx aborts a read already pending.
+            unsafe {
+                SetEvent(self.cancel.0);
+                CancelIoEx(self.handle(), ptr::null());
+            }
         }
     }
 
@@ -432,10 +506,23 @@ mod imp {
         }
     }
 
+    // SAFETY: an event HANDLE is an opaque kernel object handle. The Win32
+    // event APIs (SetEvent, WaitForSingleObject/WaitForMultipleObjects) are
+    // thread-safe, and CloseHandle only runs when the last Arc reference drops.
+    unsafe impl Send for Event {}
+    unsafe impl Sync for Event {}
+
     impl Read for Stream {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             if buf.is_empty() {
                 return Ok(0);
+            }
+            // SAFETY: `cancel.0` is a valid event handle.
+            if unsafe { WaitForSingleObject(self.cancel.0, 0) } == WAIT_OBJECT_0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "IPC transport was shut down",
+                ));
             }
             let event = Event::new()?;
             let mut overlapped = OVERLAPPED {
@@ -460,11 +547,44 @@ mod imp {
                 if err.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
                     return Err(err);
                 }
+                // Wait for either read completion or shutdown. The shutdown
+                // event closes the race where CancelIoEx ran just before this
+                // ReadFile became pending.
+                let handles = [event.0, self.cancel.0];
+                // SAFETY: both handles are valid and `handles` outlives the call.
+                let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) };
+                let cancelled = wait == WAIT_OBJECT_0 + 1;
+                if cancelled {
+                    // SAFETY: the handle and overlapped structure are alive.
+                    unsafe {
+                        CancelIoEx(self.handle(), &overlapped);
+                    }
+                } else if wait != WAIT_OBJECT_0 {
+                    let wait_error = io::Error::last_os_error();
+                    // Wait failed; cancel and wait for completion before the
+                    // stack OVERLAPPED and buffer go out of scope.
+                    // SAFETY: the handle and overlapped structure are alive.
+                    unsafe {
+                        CancelIoEx(self.handle(), &overlapped);
+                    }
+                    let mut transferred = 0u32;
+                    // SAFETY: waiting for the pending read to finish/cancel.
+                    unsafe {
+                        GetOverlappedResult(self.handle(), &overlapped, &mut transferred, 1);
+                    }
+                    return Err(wait_error);
+                }
                 let mut transferred = 0u32;
-                // SAFETY: the overlapped structure and buffer are still alive;
-                // waiting here completes the pending read before returning.
+                // SAFETY: the operation has completed or was cancelled; this
+                // call also reaps a cancelled operation before returning.
                 let finished =
                     unsafe { GetOverlappedResult(self.handle(), &overlapped, &mut transferred, 1) };
+                if cancelled {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "IPC transport was shut down",
+                    ));
+                }
                 if finished == 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -505,28 +625,31 @@ mod imp {
                 let timeout_ms = WRITE_TIMEOUT.as_millis().min(u32::MAX as u128) as u32;
                 // SAFETY: `event.0` is a valid event handle.
                 let wait = unsafe { WaitForSingleObject(event.0, timeout_ms) };
-                if wait == WAIT_TIMEOUT {
-                    // Cancel the pending write and wait for cancellation to
-                    // finish so the stack buffer and OVERLAPPED stay valid.
+                if wait != WAIT_OBJECT_0 {
+                    let wait_error = (wait != WAIT_TIMEOUT).then(io::Error::last_os_error);
+                    // Cancel the pending write and always wait for the kernel to
+                    // release the OVERLAPPED and buffer before returning, even
+                    // when the cancel races with completion. Otherwise the stack
+                    // data could be reused while the I/O is still pending.
                     // SAFETY: the handle and overlapped structure are alive.
                     unsafe {
                         CancelIoEx(self.handle(), &overlapped);
                     }
                     let mut transferred = 0u32;
-                    // SAFETY: waiting for completion of the cancelled I/O.
+                    // SAFETY: waiting for completion/cancellation of the I/O.
                     let finished = unsafe {
                         GetOverlappedResult(self.handle(), &overlapped, &mut transferred, 1)
                     };
+                    if wait == WAIT_TIMEOUT {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out writing to the Discord IPC pipe",
+                        ));
+                    }
                     if finished != 0 {
                         return Ok(transferred as usize);
                     }
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "timed out writing to the Discord IPC pipe",
-                    ));
-                }
-                if wait != WAIT_OBJECT_0 {
-                    return Err(io::Error::last_os_error());
+                    return Err(wait_error.unwrap_or_else(io::Error::last_os_error));
                 }
                 let mut transferred = 0u32;
                 // SAFETY: the event signalled that the write completed.
@@ -578,7 +701,7 @@ mod imp {
         let deadline = Instant::now() + wait;
         loop {
             match open_file(&path) {
-                Ok(file) => return Ok(Stream::new(file)),
+                Ok(file) => return Stream::new(file),
                 Err(err) if Instant::now() < deadline && is_pipe_busy(&err) => {
                     std::thread::sleep(Duration::from_millis(25));
                 }
@@ -604,7 +727,7 @@ mod imp {
             format!(r"\\?\pipe\{path}")
         };
         match open_file(&full) {
-            Ok(file) => Ok(Stream::new(file)),
+            Ok(file) => Stream::new(file).map_err(TransportError::Io),
             Err(err) if is_pipe_busy(&err) => Err(TransportError::BusyOrDenied),
             Err(err) => Err(TransportError::Io(err)),
         }

@@ -288,7 +288,7 @@ Writes are atomic (temporary file then rename) so an interrupted save does not l
 | `Discord error 4000: Invalid Payload — Discord rejected the payload…` | Discord rejected a field. Try removing buttons or external images, check that the party size is valid, and make sure the image URLs are real `http(s)` URLs. |
 | Activity is live but friends see the wrong name/icon | Stock Discord shows the Discord Application's name and icon. Use your own Application ID with the desired name/icon, or use a client that supports the name override. |
 | Activity is live but artwork is missing | Art Asset keys must exist on your application (and finish processing) before use. External URLs are fetched by Discord itself, so make sure the link is public and the image has not been removed (Imgur's `removed.png` placeholder will not display). Try an Art Asset instead. |
-| Discord shows "Unable to load parts of profile" | This toast comes from Discord, not GameVeil. Discord's log shows its own profile request being rate limited (`GET /users/…/profile [429]`) while the profile popout retries. Wait for the rate limit to reset or restart Discord. If it keeps happening, temporarily disable client mods such as BetterDiscord and try again. |
+| Discord shows "Unable to load parts of profile" | This toast comes from Discord, not GameVeil. Discord's log shows its own profile request being rate limited (`GET /users/…/profile [429]`) while the profile popout retries. GameVeil makes no HTTP requests and only sends `SET_ACTIVITY` over the local IPC pipe, so it cannot trigger a profile-fetch rate limit. Client mods can add to the problem: for example BetterDiscord's `ShowBadgesInChat` and `ShowConnections` plugins call Discord's `fetchProfile` for badges and connections. Close the profile popout, wait for the rate limit to reset or restart Discord, and if the toast persists temporarily disable those plugins to confirm. |
 | Status says "Discord unavailable — Retrying automatically…" | Discord closed the connection. GameVeil is retrying every few seconds; start/open Discord and it will reconnect and re-apply automatically. Use **Retry now** to try immediately. |
 | "Not connected — See details" after a rejection | Hover the connection card to see Discord's error. Fix the Application ID or settings and press **Go Live** again. |
 | A profile I edited by hand shows up with defaults | Unknown fields are dropped and missing fields use defaults; invalid values are clamped. Check `gameveil validate <PROFILE>` for limits. |
@@ -299,7 +299,8 @@ Writes are atomic (temporary file then rename) so an interrupted save does not l
 
 - **Stock Discord controls the app name, icon and asset namespace.** GameVeil can't change that from the RPC side. See [Your own Application ID](#your-own-application-id).
 - **Application IDs are not verified offline.** GameVeil checks that an ID is 17–20 digits and not the shipped placeholder. Whether Discord accepts it is only known when connecting; session handling and error messages reflect Discord's response.
-- **One activity at a time.** A Discord IPC session is bound to one application ID. Going live with a different profile replaces the current presence; there is no multi-profile grid in one window.
+- **One activity at a time.** A Discord IPC session is bound to one application ID. Going live with a different profile replaces the current presence; there is no multi-profile grid in one window. Likewise, running two GameVeil windows with the same Application ID makes them overwrite/clear each other's presence, so keep one window open.
+- **Client mods and plugins.** GameVeil talks only to Discord's local RPC endpoint and does not patch Discord or use its HTTP API. Stock Discord and BetterDiscord show the Application's name and artwork normally; the optional name override is only honoured by clients such as Vencord/Equicord. BetterDiscord's own plugins (for example `ShowBadgesInChat` and `ShowConnections`) request profile data from Discord's HTTP API; rate limits or profile errors caused by those requests are independent of GameVeil.
 - **Saving vs. updating.** Editing and saving a profile that is currently live does not push changes automatically — use **Update presence** so you stay in control of what is broadcast.
 - **Timers are computed when the activity is sent.** Elapsed mode uses the configured start time if it is not in the future; countdown mode resets the end to "now + duration" if the stored countdown has already expired. Updating presence recalculates them.
 - **Party ID** is generated randomly per apply when the field is empty; if you need a stable party ID across updates, enter one explicitly.
@@ -321,7 +322,7 @@ cargo build --release
 The test suite has two layers:
 
 - **Unit tests** (`src/**`) cover the framing/protocol, RPC client state machine (using an in-memory fake peer), activity payload serialisation, profile validation and clamping, store persistence and template contents.
-- **Integration tests** (`tests/ipc_e2e.rs`) start a mock Discord peer over TCP and drive the real `worker` thread through the real transport. They verify going live (including passing external image URLs unchanged in `SET_ACTIVITY`), permanent rejection of an invalid Application ID without retry loops, automatic reconnect after a dropped connection, and stopping (null activity + clean close).
+- **Integration tests** (`tests/ipc_e2e.rs`) start a mock Discord peer over TCP and drive the real `worker` thread through the real transport. They verify going live (including passing external image URLs unchanged in `SET_ACTIVITY`), permanent rejection of an invalid Application ID without retry loops, automatic reconnect after a dropped connection, and stopping (null activity + clean close). `tests/windows_pipe.rs` repeats the worker flow over a real Windows named pipe and checks that dropping a client cancels its overlapped reader and closes the pipe handle instead of leaking them.
 
 ### Developer environment variables and test hooks
 
@@ -361,6 +362,7 @@ src/
     widgets.rs     custom-painted controls and helpers
 build.rs           Windows icon/version resources via winresource
 tests/ipc_e2e.rs   end-to-end worker tests against a loopback mock Discord
+tests/windows_pipe.rs  Windows named-pipe regression tests (overlapped I/O, handle cleanup)
 ```
 
 ## Contributing

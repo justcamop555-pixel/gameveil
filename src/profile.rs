@@ -294,6 +294,12 @@ impl Profile {
         if p.party_max.is_some() && p.party_current.is_none() {
             p.party_current = Some(1);
         }
+        if let Some(current) = &mut p.party_current {
+            *current = (*current).min(i32::MAX as u32);
+        }
+        if let Some(max) = &mut p.party_max {
+            *max = (*max).min(i32::MAX as u32);
+        }
         p.buttons.truncate(MAX_BUTTONS);
         for button in &mut p.buttons {
             button.label = truncate_chars(button.label.trim(), MAX_BUTTON_LABEL).to_string();
@@ -371,6 +377,9 @@ impl Profile {
             }
         }
         if let (Some(current), Some(max)) = (self.party_current, self.party_max) {
+            if current > i32::MAX as u32 || max > i32::MAX as u32 {
+                issues.push(format!("Party sizes must be at most {}.", i32::MAX));
+            }
             if max == 0 || current > max {
                 issues.push(format!(
                     "Party size {current} of {max} is impossible: the maximum must be at least 1 and not smaller than the current size."
@@ -661,6 +670,19 @@ mod tests {
         p.party_max = Some(1);
         p.party_current = Some(1);
         assert!(p.validate().iter().any(|i| i.contains("maximum size of 1")));
+    }
+
+    #[test]
+    fn oversized_party_sizes_are_rejected_and_clamped() {
+        let mut p = sample();
+        p.party_current = Some(u32::MAX);
+        p.party_max = Some(u32::MAX);
+        assert!(p.validate().iter().any(|i| i.contains("at most")));
+        let clamped = p.clamped();
+        assert_eq!(clamped.party_current, Some(i32::MAX as u32));
+        assert_eq!(clamped.party_max, Some(i32::MAX as u32));
+        let activity = clamped.build_activity(unix_ms(), false);
+        assert_eq!(activity.party_size, Some([i32::MAX, i32::MAX]));
     }
 
     #[test]

@@ -73,6 +73,8 @@ enum Mode {
     Accept,
     /// Read the handshake, then close the connection with code 4000.
     RejectInvalidClient,
+    /// Accept the handshake but reject every `SET_ACTIVITY` with an ERROR event.
+    RejectPayload,
     /// Drop the first connection without answering, then behave normally.
     DropFirstThenAccept,
 }
@@ -217,6 +219,18 @@ fn handle_discord_connection(mut stream: TcpStream, mode: &Mode, log: &Arc<Mutex
                         .unwrap_or_else(|p| p.into_inner())
                         .activities
                         .push(activity);
+                    if matches!(mode, Mode::RejectPayload) {
+                        let error = json!({
+                            "cmd": "SET_ACTIVITY",
+                            "evt": "ERROR",
+                            "nonce": nonce,
+                            "data": {"code": 4000, "message": "Invalid Payload"}
+                        });
+                        if write_frame(&mut stream, OP_FRAME, &error.to_string()).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                     let response = json!({"cmd": "SET_ACTIVITY", "data": null, "nonce": nonce});
                     if write_frame(&mut stream, OP_FRAME, &response.to_string()).is_err() {
                         break;
@@ -380,6 +394,78 @@ fn worker_goes_live_sends_external_urls_and_clears() {
         assert_eq!(log.activities[1], None, "clear should send a null activity");
     }
 
+    shutdown_worker(&handle, &rx);
+}
+
+#[test]
+fn clear_queued_behind_an_apply_still_stops() {
+    let _lock = env_lock();
+    let discord = MockDiscord::start(Mode::Accept);
+    let _env = EndpointGuard::set(&discord.addr);
+
+    let (handle, rx) = worker::spawn(|| {});
+    // Simulates pressing Stop while "Applying…" is still shown: the worker
+    // processes the apply and the queued clear in order.
+    handle.apply(1, CLIENT_ID, sample_activity());
+    handle.clear(2);
+
+    let events = pump(&rx, Duration::from_secs(5), |event| {
+        matches!(
+            event,
+            WorkerEvent::Cleared { .. } | WorkerEvent::ClearFailed { .. }
+        )
+    });
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, WorkerEvent::Cleared { request_id: 2 })),
+        "queued clear should succeed: {events:?}"
+    );
+    let log = discord.log();
+    assert_eq!(log.activities.len(), 2, "apply followed by clear");
+    assert!(log.activities[0].is_some());
+    assert_eq!(log.activities[1], None);
+    drop(log);
+
+    shutdown_worker(&handle, &rx);
+}
+
+#[test]
+fn worker_closes_the_session_after_a_rejected_apply() {
+    let _lock = env_lock();
+    let discord = MockDiscord::start(Mode::RejectPayload);
+    let _env = EndpointGuard::set(&discord.addr);
+
+    let (handle, rx) = worker::spawn(|| {});
+    handle.apply(1, CLIENT_ID, sample_activity());
+    let events = pump(&rx, Duration::from_secs(5), is_applied);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, WorkerEvent::State(ConnectionState::Disconnected))),
+        "worker should close the session after a non-connection failure: {events:?}"
+    );
+    match events.last() {
+        Some(WorkerEvent::ApplyFailed {
+            request_id,
+            retryable,
+            connection_lost,
+            ..
+        }) => {
+            assert_eq!(*request_id, 1);
+            assert!(!retryable);
+            assert!(!connection_lost);
+        }
+        other => panic!("expected ApplyFailed, got {other:?} (events: {events:?})"),
+    }
+
+    // The worker must not reconnect in the background after the GUI gave up.
+    std::thread::sleep(Duration::from_millis(2400));
+    assert_eq!(
+        discord.log().connections,
+        1,
+        "rejected apply should not leave a background reconnect"
+    );
     shutdown_worker(&handle, &rx);
 }
 
