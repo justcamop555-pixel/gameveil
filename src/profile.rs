@@ -159,7 +159,7 @@ impl Default for Button {
     fn default() -> Self {
         Self {
             label: "Learn more".into(),
-            url: "https://github.com/gameveil/gameveil".into(),
+            url: "https://github.com/justcamop555-pixel/gameveil".into(),
         }
     }
 }

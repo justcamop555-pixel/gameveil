@@ -7,8 +7,8 @@ rust-version = "1.85"
 description = "Create custom Discord game activity (Rich Presence) without actually running a game"
 license = "MIT"
 readme = "README.md"
-homepage = "https://github.com/gameveil/gameveil"
-repository = "https://github.com/gameveil/gameveil"
+homepage = "https://github.com/justcamop555-pixel/gameveil"
+repository = "https://github.com/justcamop555-pixel/gameveil"
 keywords = ["discord", "rich-presence", "rpc", "activity", "gui"]
 categories = ["command-line-utilities", "gui"]
 

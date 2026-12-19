@@ -15,7 +15,7 @@ use crate::profile::{DEFAULT_CLIENT_ID, Profile, is_valid_client_id};
 use crate::store::Settings;
 
 const PORTAL_URL: &str = "https://discord.com/developers/applications";
-const REPO_URL: &str = "https://github.com/gameveil/gameveil";
+const REPO_URL: &str = "https://github.com/justcamop555-pixel/gameveil";
 
 fn modal_frame() -> Frame {
     Frame::new()

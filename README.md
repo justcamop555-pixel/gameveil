@@ -11,6 +11,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-34D77F.svg"></a>
+  <a href="https://github.com/justcamop555-pixel/gameveil/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/justcamop555-pixel/gameveil/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="Rust 1.85+" src="https://img.shields.io/badge/rust-1.85%2B-orange.svg">
   <img alt="Platforms: Windows, Linux, macOS" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-4B5563.svg">
 </p>
@@ -77,14 +78,14 @@ GameVeil is a small, open-source "presence studio": describe what you want Disco
 
 ### Pre-built binaries
 
-Release builds are produced from this repository with `cargo build --release`. If you are building from source, see below; pre-built archives are published on the repository's Releases page when available.
+Release builds are produced from this repository with `cargo build --release`. Tagged releases (`v*`) are built by GitHub Actions and attached to the [Releases page](https://github.com/justcamop555-pixel/gameveil/releases) when available. If you are building from source, see below.
 
 ### Build from source
 
 You need a recent Rust toolchain (**Rust 1.85 or newer**, because GameVeil uses the 2024 edition).
 
 ```sh
-git clone https://github.com/gameveil/gameveil.git
+git clone https://github.com/justcamop555-pixel/gameveil.git
 cd gameveil
 cargo build --release
 ```
@@ -304,7 +305,7 @@ Writes are atomic (temporary file then rename) so an interrupted save does not l
 - **Saving vs. updating.** Editing and saving a profile that is currently live does not push changes automatically — use **Update presence** so you stay in control of what is broadcast.
 - **Timers are computed when the activity is sent.** Elapsed mode uses the configured start time if it is not in the future; countdown mode resets the end to "now + duration" if the stored countdown has already expired. Updating presence recalculates them.
 - **Party ID** is generated randomly per apply when the field is empty; if you need a stable party ID across updates, enter one explicitly.
-- **UI and OS support.** The GUI is built with `eframe`/`egui` and uses OpenGL (glow). Windows is the primary development and smoke-test platform; Linux and macOS socket discovery is implemented and covered by CI builds, but platform-specific quirks in Discord clients/Flatpak/Snap setups can vary.
+- **UI and OS support.** The GUI is built with `eframe`/`egui` and uses OpenGL (glow). Windows is the primary development and smoke-test platform; Linux and macOS are built and tested in CI, but platform-specific quirks in Discord clients/Flatpak/Snap setups can vary.
 - **Templates and example art** use third-party URLs; they are illustrative and not required for the app to work.
 - **Discord ToS.** GameVeil only talks to your own local Discord client using the same local RPC endpoint games use. Use it responsibly; automating a real game's presence is not the same as playing it, and some communities may have their own rules about fake activity.
 

@@ -146,7 +146,7 @@ fn dev_log() -> Profile {
         small_text: "Pomodoro session".into(),
         buttons: vec![Button {
             label: "GameVeil on GitHub".into(),
-            url: "https://github.com/gameveil/gameveil".into(),
+            url: "https://github.com/justcamop555-pixel/gameveil".into(),
         }],
         ..base("Visual Studio Code", ActivityKind::Playing)
     }
