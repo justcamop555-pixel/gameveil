@@ -1,0 +1,48 @@
+[package]
+name = "gameveil"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+rust-version = "1.85"
+description = "Create custom Discord game activity (Rich Presence) without actually running a game"
+license = "MIT"
+readme = "README.md"
+homepage = "https://github.com/gameveil/gameveil"
+repository = "https://github.com/gameveil/gameveil"
+keywords = ["discord", "rich-presence", "rpc", "activity", "gui"]
+categories = ["command-line-utilities", "gui"]
+
+[lib]
+name = "gameveil"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gameveil"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+ctrlc = "3.4"
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+getrandom = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["rustls", "multipart"] }
+
+[build-dependencies]
+# Only used when the target OS is Windows (see build.rs); kept unconditional so
+# the build script compiles on every host, including cross-compiles.
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 2

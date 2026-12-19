@@ -1,4 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#16a34a"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">G</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="GameVeil icon">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#68EBA9"/>
+      <stop offset="0.55" stop-color="#2FC97A"/>
+      <stop offset="1" stop-color="#15935A"/>
+    </linearGradient>
+  </defs>
+  <rect x="26" y="26" width="460" height="460" rx="112" fill="url(#bg)"/>
+  <rect x="30" y="30" width="452" height="452" rx="108" fill="none" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="6"/>
+  <text x="256" y="272" text-anchor="middle" dominant-baseline="central" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="330" font-weight="800" fill="#06261A">G</text>
 </svg>
