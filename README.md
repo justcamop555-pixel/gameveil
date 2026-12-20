@@ -11,6 +11,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-34D77F.svg"></a>
+  <a href="https://github.com/justcamop555-pixel/gameveil/releases/latest"><img alt="Download latest release" src="https://img.shields.io/github/v/release/justcamop555-pixel/gameveil?color=34D77F&label=download"></a>
   <a href="https://github.com/justcamop555-pixel/gameveil/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/justcamop555-pixel/gameveil/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="Rust 1.85+" src="https://img.shields.io/badge/rust-1.85%2B-orange.svg">
   <img alt="Platforms: Windows, Linux, macOS" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-4B5563.svg">
@@ -78,7 +79,17 @@ GameVeil is a small, open-source "presence studio": describe what you want Disco
 
 ### Pre-built binaries
 
-Release builds are produced from this repository with `cargo build --release`. Tagged releases (`v*`) are built by GitHub Actions and attached to the [Releases page](https://github.com/justcamop555-pixel/gameveil/releases) when available. If you are building from source, see below.
+Download the latest release from the [Releases page](https://github.com/justcamop555-pixel/gameveil/releases/latest), or use the direct links below (they always point to the latest published release):
+
+| Platform | Download |
+| --- | --- |
+| Windows (x64) | [gameveil-windows-x64.zip](https://github.com/justcamop555-pixel/gameveil/releases/latest/download/gameveil-windows-x64.zip) |
+| Linux (x64) | [gameveil-linux-x64.tar.gz](https://github.com/justcamop555-pixel/gameveil/releases/latest/download/gameveil-linux-x64.tar.gz) |
+| macOS | [gameveil-macos.tar.gz](https://github.com/justcamop555-pixel/gameveil/releases/latest/download/gameveil-macos.tar.gz) |
+
+Unzip the Windows archive to get `gameveil.exe`; extract the Linux/macOS archive with `tar -xzf <archive>` to get the `gameveil` executable.
+
+Release builds are produced from this repository with `cargo build --release`. Tagged releases (`v*`) are built by GitHub Actions and attached to the Releases page. If you are building from source, see below.
 
 ### Build from source
 
